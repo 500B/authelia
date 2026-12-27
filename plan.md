@@ -37,7 +37,7 @@ A prototype of the core copy logic passed for all nine source and target combina
 See [Evidence](#evidence-from-the-prototype). It also found a backend difference that would have broken a naive
 implementation.
 
-The issue is labelled `status/needs-design`, so the first deliverable is an architecture decision record, and
+The issue is labeled `status/needs-design`, so the first deliverable is an architecture decision record, and
 [Open questions](#open-questions-for-the-maintainers) lists what it has to settle. No issue comments were visible when
 this was written, so no maintainer direction is assumed.
 
@@ -217,7 +217,7 @@ directory, and sessions when `session.storage` is `cache`. The documentation mus
    `user_opaque_identifier`, `oauth2_consent_preconfiguration`, `oauth2_consent_session`, then the rest by name.
 4. For each table, look up its columns, leave out generated ones, and select the rest by name ordered by primary key.
 5. Take each column's kind from `sql.ColumnType.DatabaseTypeName()`, never from the Go type of the scanned value. An
-   unrecognised type name is an error, so a future migration cannot silently produce a bad backup.
+   unrecognized type name is an error, so a future migration cannot silently produce a bad backup.
 6. Stream rows into the zip entry while counting them and hashing the uncompressed bytes.
 7. Write the manifest and its HMAC, then close. Write to a temporary file in the destination directory and rename it
    into place, so a partial file never appears under the final name.
@@ -262,7 +262,7 @@ Failure handling:
 ### Rules for moving between backends
 
 The table and the first four rules below were observed on real databases during the prototype. The fifth rule is
-documented behaviour of the backends that the prototype did not exercise.
+documented behavior of the backends that the prototype did not exercise.
 
 | Kind    | SQLite                          | PostgreSQL                  | MySQL and MariaDB         |
 | :------ | :------------------------------ | :-------------------------- | :------------------------ |
@@ -342,11 +342,12 @@ them:
 ### Phase 0: architecture decision record
 
 The label requires a formal design step, and the project keeps these in
-`docs/content/reference/architecture-decision-log/`, where the next id is 4.
+`docs/content/reference/architecture-decision-log/`.
 
-- Scaffold with `authelia-gen docs manage adr add`, then write `4.md` from the Design section above and the open
-  questions below.
-- Link it from the issue and ask for a decision on each open question.
+- **Drafted** as `docs/content/reference/architecture-decision-log/4.md` with the status Proposed. It was scaffolded
+  with `authelia-gen docs manage adr add` and carries the Design section above and the open questions below.
+- **Still to do:** open a pull request for it upstream, link it from the issue, and ask for a decision on each open
+  question. Put the pull request in the record's change log, which shows `N/A` until one exists.
 
 **Done when** a maintainer accepts the record. Phases 1 to 3 assume the recommendations stand, so adjust them first if a
 decision goes the other way.
@@ -424,7 +425,7 @@ Commit types: `docs` and `test(suites)`.
 
 ### Phase 4: automatic backup before migrations (follow-up)
 
-A separate pull request, because it adds configuration and changes startup behaviour. The engine from Phase 1 already
+A separate pull request, because it adds configuration and changes startup behavior. The engine from Phase 1 already
 handles a database that is not at the latest schema, which is the only thing this needs from it.
 
 - **Explicit form:** `authelia storage migrate up --backup <file>` backs up, then migrates.
@@ -517,7 +518,7 @@ Each has a recommendation, and the plan above assumes it.
    wrote.
 7. **Encrypting the whole file.** Recommended: not in the first version. Operators can encrypt the file with their own
    tooling.
-8. **The Phase 4 setting.** Name, shape, retention, and behaviour with several replicas.
+8. **The Phase 4 setting.** Name, shape, retention, and behavior with several replicas.
 
 ## Out of scope
 
