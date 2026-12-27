@@ -70,5 +70,11 @@ this instance if you wanted to downgrade to pre1 you would need to use an Authel
 |       33       |      4.40.0      |                                          Two-Factor Recovery Codes                                           |
 |       34       |      4.40.0      |                                         External Identity Providers                                          |
 |       35       |      4.40.0      |                    OAuth 2.0 Consent Sessions bound to the User Agent which created them                     |
+|       36       |      4.40.0      |         Indexes on the Challenge ID column of the OAuth 2.0 Session Tables for PostgreSQL and SQLite         |
+|       37       |      4.40.0      |          User Metadata Table recording user creation, last sign in, and last password change dates           |
+|       38       |      4.40.0      |            OAuth 2.0 Demonstrating Proof of Possession (DPoP) and OpenID Connect Key Binding 1.0             |
+|       39       |      4.40.0      |       OAuth 2.0 replay protection for Identity Assertion JWT Authorization Grants from trusted issuers       |
+|       40       |      4.40.0      |   OAuth 2.0 Refresh Token Grace Period and indexes on the Signature column of the OAuth 2.0 Session Tables   |
+|       41       |      4.40.0      |          User Details Digest and update time recorded for the OpenID Connect 1.0 `updated_at` claim          |
 
 [RFC9068]: https://datatracker.ietf.org/doc/html/rfc9068
