@@ -338,6 +338,14 @@ them:
 - Every new file needs the SPDX header, or `reuse lint` fails.
 - The patch coverage target in `.codecov.yml` is 90%.
 - Generated files are regenerated, not edited: the storage mock and the command reference.
+- Spelling is linted as US English (`.typos.toml`).
+- The project's Artificial Intelligence Policy (`docs/content/policies/artificial-intelligence.md`) applies to
+  everything submitted upstream:
+  - A person has to review and fully understand each change before it is submitted.
+  - The use of AI is disclosed in the first line of the pull request description.
+  - The pull request description, the discussion, and replies to reviewers are written by a person, not by an AI tool.
+  - No AI tool may be listed in a commit trailer such as `Co-authored-by`.
+  - Large changes must not be produced solely by AI tools. This bears on how Phases 1 to 3 are written.
 
 ### Phase 0: architecture decision record
 
@@ -346,8 +354,12 @@ The label requires a formal design step, and the project keeps these in
 
 - **Drafted** as `docs/content/reference/architecture-decision-log/4.md` with the status Proposed. It was scaffolded
   with `authelia-gen docs manage adr add` and carries the Design section above and the open questions below.
-- **Still to do:** open a pull request for it upstream, link it from the issue, and ask for a decision on each open
-  question. Put the pull request in the record's change log, which shows `N/A` until one exists.
+- **Ready to submit** on the branch `claude/adr-storage-backup-restore`, which is one commit on top of upstream
+  `master` holding only the record. That commit is authored by the submitter and carries no AI trailer, as the
+  Artificial Intelligence Policy requires.
+- **Still to do, by a person:** open a pull request from that branch upstream, link it from the issue, and ask for a
+  decision on each open question. Then put the pull request in the record's change log, which shows `N/A` until one
+  exists.
 
 **Done when** a maintainer accepts the record. Phases 1 to 3 assume the recommendations stand, so adjust them first if a
 decision goes the other way.
