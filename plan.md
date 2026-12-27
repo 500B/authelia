@@ -354,10 +354,13 @@ The label requires a formal design step, and the project keeps these in
 
 - **Drafted** as `docs/content/reference/architecture-decision-log/4.md` with the status Proposed. It was scaffolded
   with `authelia-gen docs manage adr add` and carries the Design section above and the open questions below.
-- **Ready to submit** on the branch `claude/adr-storage-backup-restore`, which is one commit on top of upstream
+- **Ready to carry over** on the branch `claude/adr-storage-backup-restore`, which is one commit on top of upstream
   `master` holding only the record. That commit is authored by the submitter and carries no AI trailer, as the
   Artificial Intelligence Policy requires.
-- **Still to do, by a person:** open a pull request from that branch upstream, link it from the issue, and ask for a
+- **This repository is a draft.** The pull request will be opened from a fresh fork, so that commit has to be brought
+  into the new fork first, either by cherry-picking it or by copying `4.md` and raising `next_id` in
+  `.adr.config.json`. If the new fork starts from a later upstream `master`, check that the next record id is still 4.
+- **Still to do, by a person:** open a pull request from the new fork upstream, link it from the issue, and ask for a
   decision on each open question. Then put the pull request in the record's change log, which shows `N/A` until one
   exists.
 
