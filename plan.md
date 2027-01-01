@@ -7,7 +7,8 @@ SPDX-License-Identifier: Apache-2.0
 # Plan: storage backup and restore commands
 
 Plan for [authelia/authelia#13272](https://github.com/authelia/authelia/issues/13272), "Add backup and restore
-commands". Written against commit `584f014`, where the latest storage schema version is 41.
+commands". Written against commit `584f014`, where the latest storage schema version is 41, and revised after a second,
+independent validation at `7ef4579`, which differs from it only in dependency versions.
 
 ## Summary
 
@@ -21,8 +22,9 @@ authelia storage restore <file> [--exclude <group>,...]
 
 - **backup** writes every row of every Authelia table to one file. Authelia does this itself through its existing
   database connection, so no `pg_dump`, `mysqldump` or `sqlite3` is needed.
-- **restore** loads that file into an empty database on any supported backend. A backup taken from SQLite restores into
-  PostgreSQL or MySQL and the reverse, which gives the backend migration path the issue asks for.
+- **restore** loads that file into an empty database. A backup taken at the latest schema version restores into any
+  supported backend, so one taken from SQLite restores into PostgreSQL or MySQL and the reverse. That is the backend
+  migration path the issue asks for. An older backup restores into the backend it came from.
 - **backup verify** checks a file is complete, unmodified, and readable with the configured encryption key, without
   touching a database.
 
@@ -37,9 +39,13 @@ A prototype of the core copy logic passed for all nine source and target combina
 See [Evidence](#evidence-from-the-prototype). It also found a backend difference that would have broken a naive
 implementation.
 
+A second run, written independently of the prototype, reproduced that result and went further. It found four places
+where the first version of this plan would not have worked, and this version corrects them. See
+[Evidence from the validation](#evidence-from-the-validation).
+
 The issue is labeled `status/needs-design`, so the first deliverable is an architecture decision record, and
 [Open questions](#open-questions-for-the-maintainers) lists what it has to settle. No issue comments were visible when
-this was written, so no maintainer direction is assumed.
+this was written or when it was revised, so no maintainer direction is assumed.
 
 ## What the issue asks for
 
@@ -84,7 +90,9 @@ Rules that differ from the other storage commands:
   accepts any schema version from 1 up to the latest this binary knows, so a database can be backed up before it is
   upgraded. It still requires a valid encryption key.
 - `restore` needs no "type DESTROY to continue" prompt because it only ever writes to an empty database.
-- Cross-backend migration is `backup` with the old configuration, then `restore` with the new one.
+- Cross-backend migration is `backup` with the old configuration, then `restore` with the new one. The backup has to be
+  at the latest schema version, so a database is upgraded before it is moved. The reason is under
+  [Rules for moving between backends](#rules-for-moving-between-backends).
 
 Why `backup` and `restore` rather than the `export` and `import` named in the issue body: the existing `import`
 commands add records to a live database, while this one rebuilds a whole database and insists it is empty. Different
@@ -100,7 +108,9 @@ manifest.json             written last, read first
 manifest.json.hmac        keyed checksum of manifest.json
 ```
 
-`manifest.json` describes everything needed to restore without consulting the source database:
+`manifest.json` describes everything needed to restore without consulting the source database. A backup taken from
+SQLite also carries `orphans`, the number of rows in each table that break a foreign key. See
+[Rules for moving between backends](#rules-for-moving-between-backends).
 
 ```json
 {
@@ -179,7 +189,8 @@ How the contents are chosen:
 - Which tables to read is decided by listing the tables that exist and keeping those on a fixed list of every table name
   Authelia migrations have ever created: the 34 current names plus `u2f_devices` and `webauthn_devices` from older
   schemas. Anything else found in the database is skipped with a warning. That covers a database shared with another
-  application, SQLite's own `sqlite_sequence`, and `_bkp_*` tables left by an interrupted migration.
+  application, SQLite's own `sqlite_sequence`, and `_bkp_*` tables. Those are left by an interrupted migration or, at
+  versions 2 to 6 on PostgreSQL and MySQL, by the version 2 migration itself. They hold copies that nothing reads.
 - Row identifiers are kept. `oauth2_consent_session.preconfiguration` references `oauth2_consent_preconfiguration.id`,
   so they have to be.
 
@@ -190,10 +201,15 @@ directory, and sessions when `session.storage` is `cache`. The documentation mus
 
 - **Encrypted columns are copied as ciphertext.** This works across backends because the additional authenticated data
   binds each value to its table, column and a natural key such as the username or signature, never to a numeric id or a
-  backend (`internal/storage/encryption_aad.go:74`). The prototype confirmed encrypted values still decrypt after moving
-  between all three backends.
+  backend (`internal/storage/encryption_aad.go:74`). The prototype and the validation both confirmed encrypted values
+  still decrypt after moving between all three backends.
 - **The `encryption` table comes along**, so the HMAC keys stored in it keep working. One-time codes, TOTP history,
   recovery codes, external identity links and session identifiers all depend on them.
+- **Session data is the one column the storage key does not cover.** The `data` column of the `session` table is sealed
+  with a key derived from `session.secret`, not from the storage encryption key (`internal/session/provider.go:25`), and
+  is bound to the cookie domain. It is copied as stored like everything else. Restored sessions work only while
+  `session.secret` and the domain are unchanged. Otherwise they are dead rows and users sign in again. `change-key` does
+  not touch this column and the encryption check does not cover it.
 - **Restoring with a different key** is not a special case: restore with the old key using `--encryption-key`, then run
   the existing `authelia storage encryption change-key`.
 - **The manifest is authenticated.** `manifest.json.hmac` is an HMAC-SHA256 of the manifest bytes, keyed by
@@ -204,6 +220,7 @@ directory, and sessions when `session.storage` is `cache`. The documentation mus
   The reason to bother: most columns are not encrypted, and some of them matter. Someone able to edit a backup could
   remap `user_opaque_identifier` rows to change who an OpenID Connect subject is, delete bans, or add a consent
   pre-configuration. The check also turns "wrong encryption key" into one clear error before anything is written.
+
 - **The file is not encrypted as a whole.** Usernames, IP addresses, email addresses and authentication logs are
   readable in it, exactly as they are in the database. It is created with mode `0600`, and the documentation tells
   operators to protect it as they protect the database.
@@ -215,16 +232,23 @@ directory, and sessions when `session.storage` is `cache`. The documentation mus
    `sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}`, which does not block a running Authelia.
 3. List the tables, filter them as described above, and order them so referenced tables come first:
    `user_opaque_identifier`, `oauth2_consent_preconfiguration`, `oauth2_consent_session`, then the rest by name.
-4. For each table, look up its columns, leave out generated ones, and select the rest by name ordered by primary key.
+4. For each table, look up its columns, leave out generated ones, and select the rest by name ordered by `id`.
+   `recovery_codes_lock` is the one table without an `id` and is ordered by `username`. Do not take the ordering column
+   from the catalog: on PostgreSQL `totp_configurations` has no primary key.
 5. Take each column's kind from `sql.ColumnType.DatabaseTypeName()`, never from the Go type of the scanned value. An
    unrecognized type name is an error, so a future migration cannot silently produce a bad backup.
 6. Stream rows into the zip entry while counting them and hashing the uncompressed bytes.
-7. Write the manifest and its HMAC, then close. Write to a temporary file in the destination directory and rename it
+7. On SQLite, run `PRAGMA foreign_key_check` in the same transaction. Warn when it reports rows, naming the tables, and
+   record the count for each table in the manifest as `orphans`. Such a backup restores into SQLite but not into
+   PostgreSQL or MySQL.
+8. Write the manifest and its HMAC, then close. Write to a temporary file in the destination directory and rename it
    into place, so a partial file never appears under the final name.
 
-On SQLite the transaction blocks other writers for as long as the backup runs. The driver ignores transaction options
-and the provider's DSN sets `_txlock=immediate` (`internal/storage/const.go:107`). That is milliseconds for a typical
-database and roughly ten seconds per million log rows. Document it and suggest `--exclude logs` or a quiet period.
+On SQLite the transaction holds the write lock for as long as the backup runs. The driver ignores transaction options
+and the provider's DSN sets `_txlock=immediate` (`internal/storage/const.go:107`). A running Authelia can still read,
+but it does not simply wait to write: each write waits for the driver's five second busy timeout and then fails with
+`database is locked`, so sign-ins made during a longer backup fail. That is milliseconds for a typical database and
+roughly ten seconds per million log rows. Document it and suggest `--exclude logs` or a quiet period.
 
 ### Restore procedure
 
@@ -235,34 +259,54 @@ Steps 1 to 4 change nothing, so a restore that cannot succeed fails before it to
 2. Validate the manifest: `format` is 1, the schema version is between 1 and the latest this binary knows, every table
    is on the known list, every table and column name matches `^[a-z][a-z0-9_]*$`, and every entry is exactly
    `tables/<table>.jsonl`. Names from the archive are placed into SQL text, so this is a security control, not tidiness.
+   Two more checks apply when the target is a different backend from the one in the manifest: the schema version has to
+   be the latest this binary knows, and PostgreSQL and MySQL, which enforce foreign keys, refuse a backup whose manifest
+   lists `orphans`. Both are explained under [Rules for moving between backends](#rules-for-moving-between-backends).
 3. Read every table entry once to confirm its row count, its SHA-256, and that every row decodes with the right number
    of values. Nothing is ever extracted to disk.
-4. Check the target is empty: `SchemaVersion` returns 0.
+4. Check the target is empty: it holds no table on the known list and no table whose name starts with `_bkp_`, compared
+   without regard to case. `SchemaVersion` returning 0 is not that check. Unless the tables it finds are those of a
+   pre-1 database, it returns 0 for anything without a `migrations` table
+   (`internal/storage/sql_provider_schema.go:87`), and every migration creates its tables with `IF NOT EXISTS`. With one
+   Authelia table left in a database, SQLite and MySQL built the whole schema around it and kept its rows.
 5. Create the schema at the backup's version with `SchemaMigrate(ctx, true, manifest.schema_version)`.
 6. In one transaction:
-   1. Delete the rows step 5 wrote to `encryption` and `migrations`. The backup's rows replace them.
+   1. Delete the rows step 5 wrote to `encryption` and `migrations`. The backup's rows replace them. No other table
+      holds rows at this point: the migrations seed nothing else.
    2. For each table in manifest order, check every archive column exists in the target, then insert the rows **by
       column name** in batches. Generated columns in the target are left for the database to compute.
    3. On PostgreSQL, move each `id` sequence past the restored rows with `setval(pg_get_serial_sequence(...))`. SQLite
-      and MySQL advance on their own, which the prototype confirmed.
+      and MySQL advance on their own, which the prototype confirmed. On every backend the next id follows the highest
+      restored one, not the source's own position, so an id freed by deleting the newest rows before the backup can be
+      issued again. Nothing in the schema depends on that: the only column that refers to a numeric id is
+      `oauth2_consent_session.preconfiguration`, and Authelia never deletes a pre-configuration.
    4. Commit.
 7. If the backup's schema version is older than the latest, run `SchemaMigrate(ctx, true, SchemaLatest)`. This also
    converts values from the pre-25 encryption scheme, because the existing migrations already do.
 8. Run the verbose encryption check (`SchemaEncryptionCheckKey(ctx, true)`) and print a per-table row count.
 
-`backup verify` is steps 1 to 3 on their own.
+`backup verify` is steps 1 to 3 on their own, without the two checks in step 2 that need a target.
 
 Failure handling:
 
-- A failure in step 6 rolls the transaction back, then migrates the empty schema down to version 0 so the command can
-  simply be run again. If that clean-up fails, say so and say what state the database is in.
+- A failure in step 6 rolls the transaction back, then drops the tables step 5 created so the command can simply be run
+  again: every table on the known list and every `_bkp_` table, in the reverse of the load order so no foreign key is in
+  the way. Step 4 established that none of them existed beforehand, so this removes nothing the restore did not create.
+  If that clean-up fails, say so and say what state the database is in.
+- The same clean-up runs when step 5 fails part way. That can leave tables behind on MySQL, where schema changes are not
+  transactional.
+- Do **not** clean up with a down migration to version 0, which is what the first version of this plan did. The
+  existing down migrations cannot reach 0 on MySQL or MariaDB from schema version 12 or later, which is every database
+  since 4.38.0, nor on PostgreSQL from versions 2 to 6. On MySQL the attempt leaves the database worse off than before
+  it. See [Existing defects](#existing-defects-found-by-the-validation).
 - A failure in step 7 leaves a consistent database at the backup's schema version with all rows loaded. Report it as a
   failed upgrade, which is what it is, and point to `authelia storage migrate up`.
 
 ### Rules for moving between backends
 
-The table and the first four rules below were observed on real databases during the prototype. The fifth rule is
-documented behavior of the backends that the prototype did not exercise.
+The table and the first four rules below were observed on real databases during the prototype and again during the
+validation. The fifth and sixth rules come from the validation. The last one mixes documented behavior of the backends
+with differences the validation found by comparing their catalogs.
 
 | Kind    | SQLite                          | PostgreSQL                  | MySQL and MariaDB         |
 | :------ | :------------------------------ | :-------------------------- | :------------------------ |
@@ -272,8 +316,8 @@ documented behavior of the backends that the prototype did not exercise.
 | `bytes` | `BLOB`                          | `BYTEA`                     | `BLOB`                    |
 | `time`  | `DATETIME`, `TIMESTAMP`         | `TIMESTAMPTZ`               | `TIMESTAMP`               |
 
-These are the names each driver reports, and between them they cover all 320 columns. SQLite includes the declared
-length, which is stripped before matching.
+These are the names each driver reports, and between them they cover all 320 columns. They also cover every column at
+every earlier schema version, back to 1. SQLite includes the declared length, which is stripped before matching.
 
 - **Generated columns are never exported or inserted.** MySQL has one that the other backends lack:
   `user_external_identity_links.issuer_digest` (`internal/storage/migrations/mysql/V0034.ExternalIdentity.up.sql:8`).
@@ -286,10 +330,40 @@ length, which is stripped before matching.
   match the unpadded value Authelia looks up.
 - **Timestamps keep the precision of the coarsest backend involved.** SQLite stores nanoseconds and PostgreSQL
   microseconds. MySQL stores whole seconds in 51 of its 52 timestamp columns, because the schema declares them as plain
-  `TIMESTAMP`. A MySQL deployment already has that precision in normal use.
+  `TIMESTAMP`. A MySQL deployment already has that precision in normal use. MariaDB drops the fraction and MySQL is
+  documented to round it, so tests compare times to within a second and not for equality.
+- **Only a backup at the latest schema version moves between backends.** Restore refuses a backup from a different
+  backend unless its schema version is the latest this binary knows. The tables and columns have had the same names on
+  all three backends at every version, but not the same constraints: a fix often reached one backend in a later
+  migration. Restore creates the target at the backup's version, so an old backup would be loaded under constraints its
+  own backend never had. Two cases from released versions failed in the validation:
+  - `oauth2_device_code_session.challenge_id` and `subject` were nullable on SQLite from version 18. On PostgreSQL both
+    were `NOT NULL`, and on MySQL `subject` was, until version 23. Versions 20 to 22 shipped in 4.39.0 to 4.39.11, and
+    a device code session starts with both empty.
+  - `cached_data.value` was a 64 KiB `BLOB` on MySQL until version 21.
+
+  An older database is moved by upgrading it first. An old backup is moved by restoring it into the backend it came
+  from and backing that up again.
+
+- **SQLite does not enforce foreign keys, so its rows can be orphans.** The provider's DSN never turns enforcement on
+  (`internal/storage/const.go:107`), so nothing is refused and nothing cascades. `authelia storage clean oauth2` deletes
+  stale consent sessions and relies on the cascade to remove the sessions issued under them
+  (`internal/storage/sql_provider.go:2914`). On SQLite those rows stay, and PostgreSQL and MySQL refuse them. This is
+  why backup step 7 counts them and restore step 2 refuses them before anything is changed. The rows are debris that the
+  other backends would already have deleted, so the remedy is to remove them from the SQLite database and back it up
+  again. How that is done is open question 10.
 - **Some data fits one backend and not another**, and the restore then fails cleanly with the table and row named:
-  usernames differing only by case under MySQL's case-insensitive collation, values longer than a `VARCHAR(n)` that
-  SQLite never enforced, timestamps outside MySQL's 1970 to 2038 range, and text PostgreSQL rejects.
+  - Usernames differing only by case, under MySQL's case-insensitive collation.
+  - Values longer than a `VARCHAR(n)` that SQLite never enforced.
+  - A WebAuthn credential description over 30 characters going into MySQL. Authelia accepts 64
+    (`internal/handlers/webauthn.go:18`) and so do the PostgreSQL and SQLite columns, but the MySQL column is
+    `VARCHAR(30)`.
+  - A value over 64 KiB going into one of MySQL's 63 `TEXT` and 13 `BLOB` columns, or over 16 MiB going into
+    `cached_data.value`. PostgreSQL and SQLite have no such limits.
+  - A `NULL` in one of the four columns that are nullable on one backend and not on another:
+    `webauthn_credentials.attachment`, `oauth2_par_context.audience`, `oauth2_par_context.resource` and
+    `cached_data.value`. Authelia wrote none in the validation.
+  - Timestamps outside MySQL's 1970 to 2038 range, and text PostgreSQL rejects.
 
 ## Evidence from the prototype
 
@@ -328,6 +402,65 @@ What it established:
 What it did not cover: the zip container and HMAC, batched inserts, Oracle MySQL as opposed to MariaDB, and anything
 larger than 100,000 rows. Those are covered by the test plan below.
 
+## Evidence from the validation
+
+The plan was checked a second time on 1 January 2027, at `7ef4579`, against the same versions of SQLite, PostgreSQL and
+MariaDB. Every file and line reference in it was checked against the code, and the copy logic was written again from
+the rules above, without the prototype. Unlike the prototype, that harness is kept. It is
+`internal/storage/zz_planverify_*_test.go` on this branch, behind the `planverify` build tag so that nothing builds it
+by default, and the comment at the top of the first file says how to run it. It is evidence for this plan and is not to
+be submitted upstream.
+
+What it confirmed:
+
+- **Every schema figure in this plan.** The 34 tables, 320 columns and identical names, the generated column, the three
+  tables with a different column order, the 15 foreign keys, the 52 timestamp columns, and the type names in the table
+  above. The migrations have created exactly the 36 table names on the known list, and the fixed table order satisfies
+  every foreign key at every schema version from 1 to 41.
+- **All nine combinations at version 41**, with the rows equal and the same provider-level checks as the prototype. 24
+  of the 34 tables held rows, among them every table with an encrypted column and every table signed with a key held in
+  the `encryption` table.
+- **Old backups at versions 24 and 33**, for all six cross-backend pairs.
+- **The backend behaviors the rules rest on:** the padding, the PostgreSQL sequences, the whole seconds, the MySQL
+  driver returning text as bytes and booleans as integers, and SQLite ignoring the transaction options.
+
+What it added:
+
+- **Old backups at every version.** Each of the six cross-backend pairs was run from every version from 1 to 40, which
+  is 240 cases. 216 restored, upgraded and passed their checks. 12 failed while loading, for the two reasons given under
+  [Rules for moving between backends](#rules-for-moving-between-backends). The last 12 could not be set up, because a
+  MySQL database cannot be migrated down past version 7.
+- **Removing a schema.** An empty schema created at each version was migrated down to 0. That works from every version
+  on SQLite, fails from versions 2 to 6 on PostgreSQL, and fails from versions 12 to 41 on MariaDB. Dropping the tables
+  in the reverse of the load order works from every version on all three, and the schema can be created again
+  afterwards.
+- **A failed load, from end to end.** A load made to fail on its last table was rolled back, its tables were dropped,
+  and the same restore then succeeded and passed every check. This held on all three backends.
+- **The empty check.** With one Authelia table left in a database and no `migrations` table, `SchemaVersion` returned 0
+  on all three backends. The migrations then ran to version 41 around that table on SQLite and MariaDB and kept its row.
+  PostgreSQL refused.
+- **Orphaned rows.** `DeleteStaleOAuth2ConsentSessions` removed a consent session on every backend. PostgreSQL and
+  MariaDB removed the five session rows issued under it and SQLite kept all five. `PRAGMA foreign_key_check` reported
+  them, and loading that SQLite database into either server failed on the foreign key.
+- **Constraints.** Comparing the catalogs at version 41 found the four columns that differ in nullability and the one
+  that differs in length.
+- **A backup on a live SQLite database.** While a transaction like the backup's was open, a write from a second process
+  waited five seconds and failed with `database is locked`. A read succeeded.
+
+What it changed in this plan:
+
+1. Restore removes its tables by dropping them, not with a down migration.
+2. A backup moves between backends only at the latest schema version.
+3. The target counts as empty only when none of the known tables exists.
+4. A backup of SQLite counts orphaned rows, and PostgreSQL and MySQL refuse a backup that has them.
+5. Rows are ordered by `id`, not by a primary key taken from the catalog.
+6. The integration tests empty a server database by dropping it, and test a failed restore on each server backend.
+7. The list of data that does not fit another backend is longer, and restored sessions are documented as depending on
+   `session.secret`.
+
+What it did not cover: the zip container and HMAC, batched inserts, Oracle MySQL, and any measurement of speed. The
+figures in the table above are the prototype's.
+
 ## Implementation
 
 Four pull requests in order, plus one follow-up. Each is reviewable on its own. Project conventions that apply to all of
@@ -345,7 +478,10 @@ them:
   - The use of AI is disclosed in the first line of the pull request description.
   - The pull request description, the discussion, and replies to reviewers are written by a person, not by an AI tool.
   - No AI tool may be listed in a commit trailer such as `Co-authored-by`.
-  - Large changes must not be produced solely by AI tools. This bears on how Phases 1 to 3 are written.
+  - Large changes must not be produced solely by AI tools. This bears on how Phases 1 to 3 are written, and on the
+    record in Phase 0, which is 400 lines drafted with one.
+  - The policy covers issues as well as pull requests, so a person writes any report of the defects listed under
+    [Existing defects](#existing-defects-found-by-the-validation).
 
 ### Phase 0: architecture decision record
 
@@ -353,16 +489,23 @@ The label requires a formal design step, and the project keeps these in
 `docs/content/reference/architecture-decision-log/`.
 
 - **Drafted** as `docs/content/reference/architecture-decision-log/4.md` with the status Proposed. It was scaffolded
-  with `authelia-gen docs manage adr add` and carries the Design section above and the open questions below.
-- **Ready to carry over** on the branch `claude/adr-storage-backup-restore`, which is one commit on top of upstream
-  `master` holding only the record. That commit is authored by the submitter and carries no AI trailer, as the
-  Artificial Intelligence Policy requires.
+  with `authelia-gen docs manage adr add` and carries the Design section above and the open questions below. It was
+  revised together with this plan after the validation.
+- **The copy set aside to carry over is out of date.** The branch `claude/adr-storage-backup-restore` is one commit on
+  top of upstream `master` holding only the record. That commit is authored by the submitter and carries no AI trailer,
+  as the Artificial Intelligence Policy requires, but it holds the record as it was before the validation. The
+  submitter replaces its `4.md` with the one on this branch, again as their own commit with no AI trailer, before
+  anything is carried over.
+- **The record has to become the submitter's own.** It was drafted with an AI tool. The policy's rules on understanding
+  every change and on large changes apply to it as much as to the code, and its Validation section makes claims the
+  submitter will be asked to stand behind. Expect to rework it in your own words. The harness that produced those
+  claims is on this branch so they can be run again.
 - **This repository is a draft.** The pull request will be opened from a fresh fork, so that commit has to be brought
   into the new fork first, either by cherry-picking it or by copying `4.md` and raising `next_id` in
   `.adr.config.json`. If the new fork starts from a later upstream `master`, check that the next record id is still 4.
 - **Still to do, by a person:** open a pull request from the new fork upstream, link it from the issue, and ask for a
   decision on each open question. Then put the pull request in the record's change log, which shows `N/A` until one
-  exists.
+  exists. Report the existing defects separately, since the plan no longer waits on them.
 
 **Done when** a maintainer accepts the record. Phases 1 to 3 assume the recommendations stand, so adjust them first if a
 decision goes the other way.
@@ -386,7 +529,8 @@ Changes to existing files:
   next to `RegulatorProvider` and `CachedDataProvider` at line 590.
 - `internal/storage/const.go`: the HKDF info string and the format version.
 - `internal/storage/errors.go`: one sentinel error per refusal, so commands and tests can match on them: wrong key or
-  modified file, unsupported format, schema version too new, target not empty, corrupt table.
+  modified file, unsupported format, schema version too new, an old backup from another backend, orphaned rows the
+  target would refuse, target not empty, corrupt table.
 - `internal/storage/sql_provider_queries_special.go`: the column lookup queries for each backend.
 - `internal/mocks/storage.go`: regenerate with `go generate github.com/authelia/authelia/v4/internal/mocks`.
 
@@ -398,6 +542,17 @@ Details that are easy to get wrong:
   names. The manifest has to be read before its HMAC can be checked, so the limits apply from the first byte.
 - Quote identifiers per backend, after the validation in restore step 2.
 - Use the configured PostgreSQL schema in every lookup, as `SchemaTables` already does.
+- Run every statement of the load on the transaction's own connection, the column lookups included. On SQLite any other
+  connection from the pool waits five seconds for the lock the load holds and then fails. The provider's own helpers,
+  such as `SchemaTables` and `SchemaVersion`, use the pool, so call them before the transaction opens.
+- Name the columns in every query that runs on both sides of a schema change. Restore changes the schema twice in one
+  process, and pgx fails with `cached plan must not change result type` when a cached `SELECT *` meets a table that has
+  gained a column.
+- Bind times as `time.Time` and never as text, so that each driver applies its own zone handling. The MySQL DSN reads
+  and writes times in the local zone.
+- The clean-up after a failed load drops tables and nothing else. On MySQL the migrations also create two stored
+  procedures, `PROC_DROP_INDEX` and `PROC_DROP_FOREIGN_KEY`. They can stay: the migration that creates them drops them
+  first.
 
 **Done when** the unit tests in the test plan pass and `golangci-lint` is clean.
 
@@ -423,8 +578,13 @@ Commit type and scope: `feat(commands)`.
 Commit types: `docs` and `test(suites)`.
 
 - New page `docs/content/configuration/storage/backups.md`: how to back up, verify and restore, how to move between
-  backends, what the file contains and what it does not, how to protect it, the SQLite write pause, and the limits on
-  moving between backends from the Design section.
+  backends, what the file contains and what it does not, how to protect it, what a backup does to a running SQLite
+  deployment, and the limits on moving between backends from the Design section.
+- The page has to be direct about three things the first version of this plan got wrong or left out. A database is
+  upgraded before it is moved to another backend. A SQLite database may hold orphaned rows, and the page says how to
+  find and remove them. A target that is not empty is emptied by the operator, and on MySQL and MariaDB that means
+  dropping and recreating the database, because `authelia storage migrate down --target 0` does not work there.
+- The page also says that restored sessions depend on `session.secret`, which is not in the backup.
 - The same page needs a security note on restoring an old backup, since any restore to an earlier point undoes later
   changes: revoked tokens and bans come back, consumed codes are unconsumed, deleted credentials return, and signed-out
   sessions become valid again. Recommend `--exclude sessions` or `authelia storage encryption rotate hmac session` when
@@ -444,6 +604,8 @@ A separate pull request, because it adds configuration and changes startup behav
 handles a database that is not at the latest schema, which is the only thing this needs from it.
 
 - **Explicit form:** `authelia storage migrate up --backup <file>` backs up, then migrates.
+- These backups are taken at an old schema version by definition, so they restore into the backend they came from. That
+  is the only use they have: putting a database back as it was before an upgrade.
 - **Automatic form:** an opt-in setting. When it is set and startup finds pending migrations on a database at version 1
   or above, back up first at `internal/storage/sql_provider.go:639`. If the backup fails, do not migrate and do not
   start: an operator who asked for a safety net should not lose it silently.
@@ -468,15 +630,23 @@ Unit tests in `internal/storage`, using real SQLite files in `t.TempDir()` as th
 - **Round trip.** Seed every table, back up, restore into a new database, compare every row, then repeat the
   provider-level checks the prototype used.
 - **Older schema versions.** For each version the down migrations can reach with data in place: seed at the latest
-  version, migrate down, back up, restore, upgrade, check.
+  version, migrate down, back up, restore, upgrade, check. SQLite reaches every version. This is a restore into the
+  same backend, which is all an old backup supports.
 - **Schema guard.** At every version from 1 to the latest, every table is on the known list and every column type maps
   to a kind. This is the test that fails when a future migration adds a table or type the engine does not know.
-- **Dependency order.** The fixed table order satisfies every foreign key the schema declares.
+- **Dependency order.** At every version, the fixed table order satisfies every foreign key the schema declares, and
+  dropping the tables in the reverse order leaves nothing behind.
 - **Refusals.** Wrong key, edited manifest, edited table data, truncated file, unknown format, schema version too new,
-  and a non-empty target. Each returns its own error and leaves the target unchanged.
+  an old backup whose manifest names another backend, a backup with orphaned rows offered to a backend that enforces
+  foreign keys, and a non-empty target. Each returns its own error and leaves the target unchanged.
+- **Not quite empty.** A target that holds one known table and no `migrations` table is refused, and so is one that
+  holds only a `_bkp_` table.
 - **Hostile archive.** Unknown or malformed table and column names, duplicate entries, and an oversized manifest or row.
 - **Exclusions.** Each group on backup and on restore, and the manifest records it.
-- **Failure clean-up.** A load that fails part way leaves the target empty and restorable.
+- **Failure clean-up.** A load that fails part way leaves the target empty, at every schema version, and the same
+  restore then succeeds.
+- **Orphaned rows.** A SQLite database whose stale consent sessions have been cleaned up reports its orphans at backup
+  and records them in the manifest.
 - **Encoding.** Nulls, empty strings, binary with zero bytes, invalid UTF-8, multi-megabyte values, and 64-bit ids.
 
 Command tests in `internal/commands`, in the style of `storage_run_test.go`: flag handling, refusing to overwrite a
@@ -485,10 +655,16 @@ file, file permissions, and the printed output.
 Integration tests, because unit tests cannot reach PostgreSQL or MySQL:
 
 - In the `Postgres`, `MySQL` and `MariaDB` suites: register TOTP for a user, back up, restore into a SQLite file using a
-  second configuration, and back up again from SQLite. Then empty the server database with
-  `authelia storage migrate down --target 0 --destroy-data`, restore the SQLite backup into it, and confirm the user can
-  still complete two-factor sign in. That covers both directions for each server backend, and it runs against Oracle
-  MySQL, which the prototype did not.
+  second configuration, and back up again from SQLite. Then empty the server database by dropping and recreating it
+  through the database container, which `DockerEnvironment.Exec` allows (`internal/suites/docker.go:192`). Restore the
+  SQLite backup into it, and confirm the user can still complete two-factor sign in. That covers both directions for
+  each server backend, and it runs against Oracle MySQL, which neither the prototype nor the validation did.
+- Do not empty the server database with `authelia storage migrate down --target 0 --destroy-data`, as the first version
+  of this plan did. It fails in the `MySQL` and `MariaDB` suites.
+- In the same three suites: a restore that fails part way leaves an empty database, and a second restore into it
+  succeeds. The unit tests cannot show this for MySQL, which is where it went wrong. A backup taken from SQLite with a
+  row the server refuses is enough to cause the failure: two usernames that differ only by case for MySQL and MariaDB,
+  and a value longer than its column for PostgreSQL.
 - In the `CLI` suite: add steps to the ordered `TestStorage..` sequence at `internal/suites/suite_cli_test.go:820` for
   back up, verify, and restore into a second SQLite path.
 
@@ -497,7 +673,13 @@ Integration tests, because unit tests cannot reach PostgreSQL or MySQL:
 - **A future migration adds a table, type or generated column the engine does not handle.** The schema guard test
   fails, and at run time an unknown type is an error and never a silent skip.
 - **The backends differ in a way not yet found.** The suites round trip real PostgreSQL, MySQL and MariaDB. That is how
-  the prototype found the generated column.
+  the prototype found the generated column. The validation found five more differences at the latest version by
+  comparing the catalogs, and none of them shows up in a round trip of ordinary data, so a round trip alone does not
+  settle this. Nothing in CI compares the three schemas with each other.
+- **An old backup is restored into a different backend.** Refused, because the older schemas did not agree between
+  backends. See [Rules for moving between backends](#rules-for-moving-between-backends).
+- **A SQLite database holds orphaned rows.** Counted at backup and refused by PostgreSQL and MySQL before anything is
+  changed. See open question 10.
 - **A restore undoes security-relevant changes made since the backup.** Documented with the remedy. See open
   question 5.
 - **The file exposes personal data.** It is created with mode `0600`, the documentation covers it, and it holds nothing
@@ -505,10 +687,38 @@ Integration tests, because unit tests cannot reach PostgreSQL or MySQL:
 - **The encryption key is lost.** The backup is then unreadable by design. The documentation says so prominently.
 - **A large database makes one long restore transaction.** Rows are streamed and batched, `--exclude logs` removes the
   usual bulk, and the measured rates are acceptable.
-- **MySQL cannot roll back schema changes if a restore fails.** Only the data load is one transaction. The empty schema
-  is then removed with the existing down migration.
+- **MySQL cannot roll back schema changes if a restore fails.** Only the data load is one transaction. The tables the
+  restore created are then dropped directly. The existing down migration cannot do it. See
+  [Existing defects](#existing-defects-found-by-the-validation).
+- **The target only looks empty.** The check is the absence of every known table, not a schema version of 0.
 - **Authelia is started against the target during a restore.** Documented. The target is empty, so nothing should be
   using it.
+
+## Existing defects found by the validation
+
+None of these is part of this work, and the design above no longer depends on any of them. They are listed so that a
+person can report them upstream. Each was observed on a real database with the harness.
+
+- **MySQL and MariaDB cannot migrate down past version 7 from version 12 or later.**
+  `V0012.WebAuthnMultiCookieDomain.down.sql:16` recreates `webauthn_devices` with an unnamed `UNIQUE KEY (kid)`, which
+  MySQL names `kid`. `V0007.ConsistencyFixes.down.sql:32` then runs `CREATE UNIQUE INDEX kid` and fails with
+  `Duplicate key name 'kid'`. The cause is in the migrations, so it does not depend on the server version. Started from
+  version 26 or later, the rollback that follows fails as well and leaves the database at version 25 with the encryption
+  key check failing. `authelia storage migrate down --target 0` has therefore not worked on these backends since 4.38.0.
+- **PostgreSQL cannot migrate down to 0 from versions 2 to 6.** The version 2 down migration fails with
+  `relation "totp_configurations_username_key" already exists`. Only a database last run by 4.34.0 to 4.37.2 is at one
+  of those versions.
+- **SQLite does not enforce foreign keys.** The DSN sets only `_txlock` (`internal/storage/const.go:107`), so
+  `PRAGMA foreign_keys` is off. `DeleteStaleOAuth2ConsentSessions` says that the session tables cascade
+  (`internal/storage/sql_provider.go:2914`), which is true on PostgreSQL and MySQL only. On SQLite
+  `authelia storage clean oauth2` leaves those rows behind.
+- **The MySQL `webauthn_credentials.description` column is `VARCHAR(30)`**
+  (`internal/storage/migrations/mysql/V0012.WebAuthnMultiCookieDomain.up.sql:10`), while Authelia accepts 64 characters
+  (`internal/handlers/webauthn.go:18`) and the other two backends store them.
+- **Four columns differ in nullability between backends at version 41:** `webauthn_credentials.attachment` is nullable
+  on SQLite only, `oauth2_par_context.audience` on PostgreSQL only, `cached_data.value` on MySQL only, and
+  `oauth2_par_context.resource` is `NOT NULL` on SQLite only. PostgreSQL's `totp_configurations` also has no primary
+  key.
 
 ## Open questions for the maintainers
 
@@ -534,14 +744,24 @@ Each has a recommendation, and the plan above assumes it.
 7. **Encrypting the whole file.** Recommended: not in the first version. Operators can encrypt the file with their own
    tooling.
 8. **The Phase 4 setting.** Name, shape, retention, and behavior with several replicas.
+9. **Old backups and other backends.** Recommended: refuse to restore a backup from a different backend unless it is at
+   the latest schema version, and say how to get there. The alternative is to allow it and let the load fail on the
+   rows the target's old schema rejects, which is what the validation saw at versions 18 to 22.
+10. **Orphaned rows in SQLite.** Recommended: count them at backup, refuse them early at restore, and fix the cause in
+    the storage layer as its own change, so that `authelia storage clean oauth2` removes on SQLite what the other
+    backends cascade. Until then the documentation gives the statements that remove them. The alternative is an option
+    for backup to leave them out, which needs the foreign keys written into the engine.
 
 ## Out of scope
 
 - Backing up anything outside the SQL storage: configuration, secrets, the users file, LDAP, or sessions kept in the
   cache backend.
 - Restoring into a database that already has data, merging, or restoring selected tables or users.
-- Emptying a non-empty target automatically. `authelia storage migrate down --target 0 --destroy-data` already exists
-  for that.
+- Emptying a non-empty target automatically. That stays a deliberate act by the operator:
+  `authelia storage migrate down --target 0 --destroy-data` on SQLite and PostgreSQL, and dropping and recreating the
+  database on MySQL and MariaDB, where that command does not work at present.
+- Fixing the defects listed under [Existing defects](#existing-defects-found-by-the-validation). They are reported and
+  fixed on their own.
 - Incremental or point-in-time backups, scheduling, and off-site copies. A cron job calling `authelia storage backup`
   covers scheduling.
 - Changes to the existing TOTP, WebAuthn and identifier export and import commands.
